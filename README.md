@@ -38,13 +38,22 @@ shadow, glare, colour cast, Gaussian, motion and defocus blur, downscaling, nois
 
 The dataset licence is CC BY-NC-ND 4.0: non-commercial use only.
 
+## Results
+
+Benchmark on the 11 UniqueData images (`scripts/evaluate.py`), each degraded 11 ways, 132 reads in total.
+Plain zxing on the raw image gets 61%; this pipeline gets 81%. Weak spots: very dark (2/11),
+dark plus blur (6/11) and motion blur (8/11). Images 0-7 were seen in training, 8-10 were not, so
+treat the number as an estimate, not a guarantee.
+
+Serial number = the top barcode, model = the last (bottom) barcode. With one barcode, EAN/UPC counts as model.
+
 ## Use
 
 ```sh
 uv venv -p 3.12 .venv && uv pip install --python .venv -r requirements.txt
 
 # read images or folders; annotated copies go to outputs/
-.venv/bin/python predict.py datasets/ photo.jpg
+.venv/bin/python predict.py datasets/ photo.jpg   # uses the newest weights from training
 .venv/bin/python predict.py photo.jpg --fast   # skip deblur/binarization variants
 
 # rebuild data, retrain, benchmark

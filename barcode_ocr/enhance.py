@@ -166,6 +166,9 @@ def auto_enhance(img: np.ndarray, q: Quality | None = None) -> np.ndarray:
     if q.noisy:
         # NL-means is slow on 12 MP photos, so denoise a smaller copy when the image is big.
         out = cv2.bilateralFilter(out, 7, 40, 7) if max(out.shape[:2]) > 1600 else denoise(out, 6)
+    if q.contrast < 30:
+        # Whole histogram squeezed into a few gray levels (very dark or washed out): stretch it first.
+        out = np.dstack([stretch(out[..., c]) for c in range(3)]) if out.ndim == 3 else stretch(out)
     if q.dark:
         out = auto_gamma(out, 0.45)
     if q.bright:
@@ -177,16 +180,44 @@ def auto_enhance(img: np.ndarray, q: Quality | None = None) -> np.ndarray:
     return out
 
 
+def stretch(gray: np.ndarray, lo: float = 1, hi: float = 99) -> np.ndarray:
+    """Percentile contrast stretch. Recovers images whose whole histogram sits in a few gray levels."""
+    a, b = np.percentile(gray, [lo, hi])
+    if b - a < 2:
+        return gray
+    return np.clip((gray.astype(np.float32) - a) * 255.0 / (b - a), 0, 255).astype(np.uint8)
+
+
+# Variants that only rescale or lightly filter. Anything else (deblur, thresholding, inversion) can
+# invent bars, so a decode from them needs a second opinion.
+SAFE_VARIANTS = {"gray", "clahe", "gamma+clahe", "unsharp", "denoise", "denoise+unsharp"}
+
+
+def vertical_blur(gray: np.ndarray, frac: float = 0.25) -> np.ndarray:
+    """Average along the bars. On a rectified crop the bars run vertically, so smoothing along y removes
+    noise (it drops by the square root of the averaged rows) while the bar edges stay sharp."""
+    k = max(3, int(gray.shape[0] * frac)) | 1
+    return cv2.GaussianBlur(gray, (1, k), sigmaX=0, sigmaY=k / 3)
+
+
 def variants(crop: np.ndarray, deep: bool = True):
     """Yield (name, gray image) alternatives of a barcode crop, cheapest and most likely first."""
     g = to_gray(crop)
     yield "gray", g
     q = analyze(g)
+    if q.contrast < 30:
+        st = stretch(g)
+        yield "stretch", st
+        yield "stretch+denoise", denoise(cv2.GaussianBlur(st, (3, 3), 0), 12)
+        yield "stretch+vblur", stretch(vertical_blur(st))
+        yield "stretch+clahe", clahe(st, 3.0)
     yield "clahe", clahe(g, 3.0)
     if q.dark or q.low_contrast:
         yield "gamma+clahe", clahe(auto_gamma(g, 0.5), 3.0)
         yield "retinex", retinex(g)
     yield "unsharp", unsharp(g, 1.5, 2.0)
+    if q.noisy or q.contrast < 30:
+        yield "vblur", clahe(vertical_blur(g), 2.0)
     if q.noisy:
         dn = denoise(g, 10)
         yield "denoise", dn

@@ -30,6 +30,9 @@ def newest_weights() -> Path | None:
     return max(files, key=lambda p: p.stat().st_mtime) if files else None
 
 
+PLAUSIBLE = re.compile(r"[0-9A-Za-z \-./+$%:]{4,}")  # characters real serial and product codes use
+
+
 LINEAR = zxingcpp.BarcodeFormat.LinearCodes if hasattr(zxingcpp.BarcodeFormat, "LinearCodes") else None
 BINARIZERS = [zxingcpp.Binarizer.LocalAverage, zxingcpp.Binarizer.GlobalHistogram]
 
@@ -133,6 +136,13 @@ def gtin_ok(s: str) -> bool | None:
     return (10 - total % 10) % 10 == d[-1]
 
 
+def ocr_score(res: tuple[str, float]) -> float:
+    """How much an OCR result looks like a barcode value: valid check digit, mostly digits or capitals, confident."""
+    text, conf = res
+    alnum = sum(c.isdigit() or c.isupper() for c in text) / max(len(text), 1)
+    return conf + (1.0 if gtin_ok(text) else 0.0) + 0.3 * alnum + (0.2 if "." not in text else 0.0)
+
+
 def clean_ocr(text: str) -> str:
     t = text.upper().replace(" ", "")
     t = re.sub(r"[^0-9A-Z\-./+]", "", t)
@@ -183,30 +193,53 @@ class BarcodeReader:
 
     @staticmethod
     def decode_variants(img: np.ndarray, deep=True):
-        """First zxing hit over the enhancement variants of `img`, as (barcode, variant name)."""
+        """zxing over the enhancement variants of `img`, as (barcode, variant name, verified).
+
+        A hit from a safe variant is verified at once. Hits from aggressive variants (deblur,
+        thresholding, inversion) are verified only when two different variants give the same text;
+        otherwise the most frequent one comes back with verified=False.
+        """
+        seen: dict[str, tuple] = {}
+        names: dict[str, set] = {}
         for name, v in enhance.variants(img, deep=deep):
             for b in BINARIZERS:
                 kw = dict(try_rotate=True, try_downscale=True, try_invert=True, binarizer=b)
                 if LINEAR is not None:
                     kw["formats"] = LINEAR
                 hits = zxingcpp.read_barcodes(v, **kw)
-                if hits:
-                    return hits[0], name
+                if not hits:
+                    continue
+                h = hits[0]
+                if not PLAUSIBLE.fullmatch(h.text):
+                    continue  # unusual characters: almost always a false Code 128 decode
+                if name in enhance.SAFE_VARIANTS:
+                    return h, name, True
+                seen.setdefault(h.text, (h, name))
+                names.setdefault(h.text, set()).add(name)
+                if len(names[h.text]) >= 2:
+                    return h, name, True
+        if seen:
+            text = max(names, key=lambda t: len(names[t]))
+            return seen[text][0], seen[text][1], False
         return None
 
     def decode(self, crop: np.ndarray, deep=True):
+        """(text, format, label, verified) of the first decode, or None."""
         h, w = crop.shape[:2]
         scales = [1.0]
         if w < 400:
             scales.append(min(4.0, 600 / max(w, 1)))
         if w > 1600:
             scales.insert(0, 1200 / w)
+        weak = None
         for s in scales:
             c = crop if s == 1.0 else cv2.resize(crop, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)
             hit = self.decode_variants(c, deep)
-            if hit:
-                return hit[0].text, hit[0].format.name, f"{hit[1]}@{s:.1f}x"
-        return None
+            if hit and hit[2]:
+                return hit[0].text, hit[0].format.name, f"{hit[1]}@{s:.1f}x", True
+            if hit and weak is None:
+                weak = (hit[0].text, hit[0].format.name, f"{hit[1]}@{s:.1f}x", False)
+        return weak
 
     # OCR
 
@@ -256,32 +289,37 @@ class BarcodeReader:
 
         for b in bars:
             bl, _ = b.size
-            num = None
-            cand = [(np.linalg.norm(n.center - b.center), i) for i, n in enumerate(nums) if i not in used]
-            cand = [c for c in cand if c[0] < bl]
-            if cand:
-                _, i = min(cand)
-                used.add(i)
-                num = nums[i]
+            cand = sorted((float(np.linalg.norm(n.center - b.center)), i) for i, n in enumerate(nums) if i not in used)
+            cand = [i for d, i in cand if d < bl][:3]
+            near = nums[cand[0]] if cand else None
             # Bars crop is oriented so the number line, when known, ends up below the bars.
-            down = num.center if num is not None else None
-            up = (2 * b.center - down) if down is not None else None
+            up = (2 * b.center - near.center) if near is not None else None
             crop = rectify(img, b.corners, 0.15, 0.1, up=up)
             dec = self.decode(crop, deep)
-            if dec is None:
+            if dec is None or not dec[3]:
                 # Wider crop including the number line, sometimes helps when the box is tight.
-                pts = np.concatenate([b.corners, num.corners]) if num is not None else b.corners
+                pts = np.concatenate([b.corners, near.corners]) if near is not None else b.corners
                 wide = cv2.boxPoints(cv2.minAreaRect(pts.astype(np.float32)))
-                dec = self.decode(rectify(img, wide, 0.25, 0.25), deep=False)
-            if num is not None:
+                dec = self.decode(rectify(img, wide, 0.25, 0.25), deep=False) or dec
+
+            ocr, num = None, None
+            # With verified bars one OCR pass (nearest line) is only a cross-check. Without them the OCR
+            # text is the answer, so try each nearby line and keep the one that looks like a barcode value.
+            for i in (cand if dec is None or not dec[3] else cand[:1]):
+                n = nums[i]
                 # The printed line spans about the bars' width; a tight number box can clip end characters.
-                pad = max(0.08, (bl / max(num.size[0], 1) - 1) / 2 + 0.06)
-                tcrop = rectify(img, num.corners, min(pad, 0.4), 0.35, up=b.center)
-            else:
+                pad = max(0.08, (bl / max(n.size[0], 1) - 1) / 2 + 0.06)
+                res = self.read_text(rectify(img, n.corners, min(pad, 0.4), 0.35, up=b.center))
+                if res and (ocr is None or ocr_score(res) > ocr_score(ocr)):
+                    ocr, num = res, n
+            if num is None and near is not None:
+                num = near
+            if num is not None:
+                used.add(nums.index(num))
+            if ocr is None and near is None:
                 # No number box: OCR the strip just below the bars.
-                h = crop.shape[0]
-                tcrop = crop[int(h * 0.75):]
-            ocr = self.read_text(tcrop) if tcrop.size else None
+                tcrop = crop[int(crop.shape[0] * 0.75):]
+                ocr = self.read_text(tcrop) if tcrop.size else None
             results.append(self._combine(dec, ocr, b, num))
 
         # Numbers without bars (bars too damaged to detect): OCR only.
@@ -302,7 +340,7 @@ class BarcodeReader:
             # Some bars are still undecoded: retry the whole frame with the enhancement variants.
             small = enhance.resize_max(img, 1600)
             hit = self.decode_variants(small, deep=False)
-            if hit:
+            if hit and hit[2]:
                 hits.append((hit[0], img.shape[1] / small.shape[1]))
         for h, hs in hits:
             p = h.position
@@ -340,6 +378,10 @@ class BarcodeReader:
                           number_box=n.corners.round(1).tolist() if n else [])
         if ocr:
             r.ocr_text, r.ocr_conf = ocr[0], round(ocr[1], 3)
+        if dec and not dec[3] and not (r.ocr_text and clean_ocr(dec[0]) == r.ocr_text):
+            # Single hit from an aggressive variant that OCR does not confirm: likely a false decode.
+            r.decoded_with = f"rejected unverified {dec[0]} ({dec[2]})"
+            dec = None
         if dec:
             r.text, r.format, r.decoded_with = dec[0], dec[1], dec[2]
             r.decoded, r.source = dec[0], "decoder"
